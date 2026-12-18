@@ -17,19 +17,20 @@ from weakref import WeakKeyDictionary
 
 from auto_chasm.trainers.wrappers import _TorchProbeWrapper
 
-# Original base dtype per model, recorded before the first mixed-precision cast so a
-# later fp32/fp16 run on the same model restores it instead of keeping bf16.
-_ORIG_BASE_DTYPE: WeakKeyDictionary[Any, Any] = WeakKeyDictionary()
+# Original dtype of every parameter, recorded before the first mixed-precision cast so
+# a later fp32/fp16 run on the same model restores it instead of keeping bf16.
+_ORIG_PARAM_DTYPES: WeakKeyDictionary[Any, dict[str, Any]] = WeakKeyDictionary()
 
 
 def apply_base_precision(raw_model: Any, mixed_precision: str) -> None:
-    """Cast the base to the dtype implied by ``mixed_precision``, idempotently.
+    """Cast the frozen base to the dtype implied by ``mixed_precision``, idempotently.
 
-    ``bf16`` casts the (frozen) base to bfloat16; ``fp32``/``fp16`` keep fp32 weights
-    (fp16 runs the forward under autocast). The cast mutates the base in place and
-    persists, so the original dtype is recorded once and restored for a non-bf16 run.
-    Otherwise a second trainer built with fp32/fp16 on a reused ``Model`` would train
-    on the stale bf16 base.
+    ``bf16`` casts the frozen parameters to bfloat16; ``fp32``/``fp16`` keep the
+    loaded dtypes (fp16 runs the forward under autocast). Trainable parameters, such
+    as LoRA adapters or an unfrozen base, are never cast: they keep the precision they
+    were loaded with, so small updates are not rounded away in bf16. Each parameter's
+    original dtype is recorded once and restored for a non-bf16 run, otherwise a
+    second trainer on a reused ``Model`` would train on the stale bf16 base.
 
     Args:
         raw_model: The base torch model (``Model.model``).
@@ -37,13 +38,19 @@ def apply_base_precision(raw_model: Any, mixed_precision: str) -> None:
     """
     import torch
 
-    orig = _ORIG_BASE_DTYPE.setdefault(raw_model, next(raw_model.parameters()).dtype)
-    target = torch.bfloat16 if mixed_precision == "bf16" else orig
+    orig = _ORIG_PARAM_DTYPES.setdefault(
+        raw_model, {name: p.dtype for name, p in raw_model.named_parameters()}
+    )
     # Cast parameters only. ``Module.to(dtype)`` would also cast float buffers such as
     # the fp32 RoPE ``inv_freq``, which degrades the base model's outputs for good.
     with torch.no_grad():
-        for param in raw_model.parameters():
-            if param.is_floating_point() and param.dtype != target:
+        for name, param in raw_model.named_parameters():
+            if not param.is_floating_point():
+                continue
+            target = orig.get(name, param.dtype)
+            if mixed_precision == "bf16" and not param.requires_grad:
+                target = torch.bfloat16
+            if param.dtype != target:
                 param.data = param.data.to(target)
 
 

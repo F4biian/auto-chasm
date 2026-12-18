@@ -101,7 +101,7 @@ class SFTTrainer:
         grad_accum_steps: int = _UNSET,
         logging_steps: int = _UNSET,
         save_steps: int = _UNSET,
-        eval_steps: int | None = None,
+        eval_steps: int | None = _UNSET,
         early_stopping_patience: int = 0,
         restore_best_weights: bool = False,
         early_stopping_metric: str = "val_loss",
@@ -123,13 +123,14 @@ class SFTTrainer:
         _require_mlx_backend(model, "SFTTrainer")
         self.model = model
 
-        # SFT-specific loss weights: an explicit value wins over config (via _UNSET),
-        # else config, else 1.0. Every trainer hyperparameter below is forwarded as its
-        # _UNSET sentinel so JointTrainer's config precedence resolves it (nothing dropped).
+        # SFT loss weights resolve like every other hyperparameter: an explicit value
+        # wins, else ``config``, else TrainingConfig(). The rest is forwarded as the
+        # _UNSET sentinel so JointTrainer resolves it the same way.
+        defaults = config if config is not None else TrainingConfig()
         if lm_weight is _UNSET:
-            lm_weight = config.lm_weight if config is not None else 1.0
+            lm_weight = defaults.lm_weight
         if probe_weight is _UNSET:
-            probe_weight = config.probe_weight if config is not None else 1.0
+            probe_weight = defaults.probe_weight
 
         if loss_fn is None:
             from auto_chasm.trainers._loss_factory import _joint_loss_from_keywords

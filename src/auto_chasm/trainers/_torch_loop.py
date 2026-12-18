@@ -48,13 +48,13 @@ def train_torch(
     model = _TorchProbeWrapper(raw_model, trainer.model._probes)
     model.train()
 
-    # Mixed precision: bf16 casts the frozen base to bfloat16 (probes/optimizer stay
-    # fp32; bf16 shares fp32's range so no scaling is needed). fp16 keeps weights fp32
-    # but runs the forward under autocast + a GradScaler (fp16's narrow range needs
-    # loss scaling). fp32 -> both are no-ops.
+    # Mixed precision: bf16 casts the frozen base to bfloat16 (trainable weights and the
+    # optimizer stay fp32; bf16 shares fp32's range so no scaling is needed). fp16 keeps
+    # weights fp32 but runs the forward under autocast + a GradScaler (fp16's narrow
+    # range needs loss scaling). fp32 -> both are no-ops.
     mp = getattr(trainer, "_mixed_precision", "fp32")
     device_type = next(raw_model.parameters()).device.type
-    apply_base_precision(raw_model, mp)  # bf16 casts the base; fp32/fp16 restore fp32 weights
+    apply_base_precision(raw_model, mp)  # bf16 casts the frozen base; fp32/fp16 restore it
     amp_dtype = torch.float16 if mp == "fp16" else None
     scaler = torch.amp.GradScaler(device_type, enabled=(mp == "fp16"))
 

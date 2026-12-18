@@ -24,6 +24,7 @@ def _model() -> Model:
 
     base.config = _C()
     m = Model(base, DummyTokenizer(), backend_name="torch")
+    m.freeze_model()  # bf16 only casts the frozen base
     m.attach_probe(ProbeConfig(name="p", layers=[0]))
     return m
 

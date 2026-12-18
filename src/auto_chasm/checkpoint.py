@@ -308,7 +308,7 @@ def _model_dtype(model: Any) -> str | None:
     """The base model's parameter dtype as a plain name, e.g. ``"bfloat16"``.
 
     Recorded so a checkpoint reloads in the precision it was trained in rather than
-    the loader default (float32 on torch).
+    the loader default (float32 on transformers < 5, the checkpoint's dtype since).
 
     Returns:
         The dtype name, or ``None`` if it cannot be determined (an older

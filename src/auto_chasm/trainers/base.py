@@ -21,6 +21,7 @@ step-level escape-hatch API::
 from __future__ import annotations
 
 import time
+import weakref
 from collections.abc import Callable, Iterator
 from functools import partial
 from pathlib import Path
@@ -35,6 +36,7 @@ from auto_chasm.trainers._metrics import (
     resolve_early_stopping_metric,
     validate_loss_weight_keys,
 )
+from auto_chasm.trainers.data_utils import seed_global_rngs
 from auto_chasm.trainers.trainable import (
     LossFn,
     _TrainableModel,
@@ -43,6 +45,50 @@ from auto_chasm.trainers.trainable import (
 )
 
 logger = get_logger(__name__)
+
+
+# Original dtype of every parameter per base model (keyed by id, MLX modules are dicts
+# and not hashable), recorded before the first bf16 cast so a later fp32 run on the
+# same model restores it instead of keeping bf16. Same contract as the torch trainer.
+_ORIG_PARAM_DTYPES: dict[int, tuple[weakref.ref[Any], dict[str, Any]]] = {}
+
+
+def _apply_base_precision(base: Any, mixed_precision: str) -> None:
+    """Cast the frozen base to the dtype implied by ``mixed_precision``, in place.
+
+    ``bf16`` casts the frozen float parameters to bfloat16; any other mode restores
+    the dtypes the model had before its first cast. Trainable parameters, such as LoRA
+    adapters, are never cast to bf16 (``Module.set_dtype`` would cast them too, and
+    their small updates then get rounded away).
+
+    Args:
+        base: The MLX base model.
+        mixed_precision: ``"fp32"`` or ``"bf16"``.
+    """
+    import mlx.core as mx
+    from mlx.utils import tree_flatten, tree_unflatten
+
+    params = tree_flatten(base.parameters())
+    key = id(base)
+    entry = _ORIG_PARAM_DTYPES.get(key)
+    if entry is None or entry[0]() is not base:
+        ref = weakref.ref(base, lambda _: _ORIG_PARAM_DTYPES.pop(key, None))
+        entry = (ref, {name: value.dtype for name, value in params})
+        _ORIG_PARAM_DTYPES[key] = entry
+    orig = entry[1]
+
+    trainable = {name for name, _ in tree_flatten(base.trainable_parameters())}
+    updates = []
+    for name, value in params:
+        if not mx.issubdtype(value.dtype, mx.floating):
+            continue
+        target = orig.get(name, value.dtype)
+        if mixed_precision == "bf16" and name not in trainable:
+            target = mx.bfloat16
+        if value.dtype != target:
+            updates.append((name, value.astype(target)))
+    if updates:
+        base.update(tree_unflatten(updates))
 
 
 def _restore_state_on_error(
@@ -152,7 +198,7 @@ class JointTrainer:
         grad_accum_steps: int = _UNSET,
         logging_steps: int = _UNSET,
         save_steps: int = _UNSET,
-        eval_steps: int | None = None,
+        eval_steps: int | None = _UNSET,
         early_stopping_patience: int = 0,
         restore_best_weights: bool = False,
         compile_step: bool | None = None,
@@ -167,7 +213,7 @@ class JointTrainer:
         lr_schedule: str = _UNSET,
         warmup_ratio: float = _UNSET,
         eval_metrics_fn: Callable[..., dict[str, float]] | None = None,
-        seed: int | None = None,
+        seed: int | None = _UNSET,
         mixed_precision: str = _UNSET,
         config: TrainingConfig | None = None,
     ) -> None:
@@ -177,14 +223,12 @@ class JointTrainer:
         mapped hyperparameters.  Individual keyword arguments override
         config values when explicitly provided.
         """
-        import mlx.core as mx
         import mlx.optimizers as optim
         from mlx.utils import tree_flatten
 
         self.wrapper = model
         self.loss_fn = loss_fn
         self.eval_metrics_fn = eval_metrics_fn
-        self.seed = seed
         self.num_iters = num_iters
         self.max_seq_length = max_seq_length
         self.early_stopping_patience = early_stopping_patience
@@ -202,33 +246,26 @@ class JointTrainer:
         self.history_save_frequency = history_save_frequency
         self.verbose = verbose
 
-        # An explicit kwarg wins over config even when it equals a default (unlike ==-tests).
-        def _pick(explicit: Any, cfg_attr: str, default: Any) -> Any:
-            if explicit is not _UNSET:
-                return explicit
-            return getattr(config, cfg_attr) if config is not None else default
+        # Every hyperparameter has exactly one default, on TrainingConfig (see Trainer).
+        defaults = config if config is not None else TrainingConfig()
 
-        learning_rate = _pick(learning_rate, "learning_rate", 2e-4)
-        weight_decay = _pick(weight_decay, "weight_decay", 0.0)
-        grad_clip_norm = _pick(grad_clip_norm, "max_grad_norm", 1.0)
-        batch_size = _pick(batch_size, "batch_size", 8)
-        grad_accum_steps = _pick(grad_accum_steps, "gradient_accumulation_steps", 1)
-        logging_steps = _pick(logging_steps, "logging_steps", 25)
-        save_steps = _pick(save_steps, "save_steps", 100)
-        output_dir = _pick(output_dir, "output_dir", "./checkpoints")
-        # eval_steps: None is its unset value ("fall back to save_steps"); config fills it.
-        eval_steps = config.eval_steps if eval_steps is None and config is not None else eval_steps
-        lr_schedule = _pick(lr_schedule, "lr_schedule", "cosine")
-        warmup_ratio = _pick(warmup_ratio, "warmup_ratio", 0.0)
-        mixed_precision = _pick(mixed_precision, "mixed_precision", "fp32")
-        if config is not None:
-            try:
-                import numpy as np
+        def _pick(explicit: Any, cfg_attr: str) -> Any:
+            return explicit if explicit is not _UNSET else getattr(defaults, cfg_attr)
 
-                np.random.seed(config.seed)
-            except ImportError:
-                pass
-            mx.random.seed(config.seed)
+        learning_rate = _pick(learning_rate, "learning_rate")
+        weight_decay = _pick(weight_decay, "weight_decay")
+        grad_clip_norm = _pick(grad_clip_norm, "max_grad_norm")
+        batch_size = _pick(batch_size, "batch_size")
+        grad_accum_steps = _pick(grad_accum_steps, "gradient_accumulation_steps")
+        logging_steps = _pick(logging_steps, "logging_steps")
+        save_steps = _pick(save_steps, "save_steps")
+        output_dir = _pick(output_dir, "output_dir")
+        eval_steps = _pick(eval_steps, "eval_steps")
+        lr_schedule = _pick(lr_schedule, "lr_schedule")
+        warmup_ratio = _pick(warmup_ratio, "warmup_ratio")
+        mixed_precision = _pick(mixed_precision, "mixed_precision")
+        self.seed = _pick(seed, "seed")
+        seed_global_rngs(self.seed)
 
         self.grad_clip_norm = grad_clip_norm
         self.batch_size = batch_size
@@ -242,13 +279,12 @@ class JointTrainer:
 
         # bf16 mixed precision: frozen base in bf16, trainable params/optimizer fp32.
         self.mixed_precision = mixed_precision
-        if mixed_precision == "bf16":
-            self._train_model.base.set_dtype(mx.bfloat16)
-        elif mixed_precision == "fp16":
+        if mixed_precision == "fp16":
             raise NotImplementedError(
                 "mixed_precision='fp16' is torch-only (needs a GradScaler MLX lacks); "
                 "use 'bf16' on MLX (numerically stable on Apple Silicon)."
             )
+        _apply_base_precision(self._train_model.base, mixed_precision)
 
         self._base_lr = learning_rate
         # The schedule's horizon must be counted in optimizer updates, not

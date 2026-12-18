@@ -1,10 +1,11 @@
 """Train a probe in bf16 mixed precision and watch it actually learn.
 
-The frozen base runs in bfloat16 while the trainable probe (and the optimizer)
-stay in float32. bf16 shares fp32's exponent range, so no loss scaling is needed;
-it halves the base's memory with no accuracy loss here. This runs the *same* code
-on MLX and PyTorch. (For fp16 on torch, pass mixed_precision="fp16" — it adds a
-GradScaler automatically; fp16 is not supported on MLX, where bf16 is preferred.)
+The frozen base runs in bfloat16 while the trainable weights (the probe, and LoRA
+adapters if any) and the optimizer stay in float32. bf16 shares fp32's exponent range,
+so no loss scaling is needed; it halves the base's memory with no accuracy loss here.
+This runs the *same* code on MLX and PyTorch. (For fp16 on torch, pass
+mixed_precision="fp16" — it adds a GradScaler automatically; fp16 is not supported on
+MLX, where bf16 is preferred.)
 
 Copy-paste runnable: downloads a small model (~270 MB) on first run.
 
@@ -91,7 +92,7 @@ def accuracy() -> float:
 
 print(f"held-out accuracy BEFORE training: {accuracy():.0%}")
 
-# The base is cast to bf16 for its forward; the probe + optimizer stay fp32.
+# The frozen base is cast to bf16 for its forward; the probe + optimizer stay fp32.
 Trainer(
     model=model,
     loss_fn=JointLoss(weights={"lm_head": 0.0, "is_question": 1.0}),

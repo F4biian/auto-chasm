@@ -532,6 +532,7 @@ class TestMixedPrecision:
 
     def test_bf16_casts_base_keeps_probe_fp32(self) -> None:
         m = _make_model()
+        m.freeze_model()
         with tempfile.TemporaryDirectory() as tmp:
             t = _trainer(m, tmp, mixed_precision="bf16", num_iters=2)
             base_dtypes = {str(v.dtype) for _, v in tree_flatten(t._train_model.base.parameters())}

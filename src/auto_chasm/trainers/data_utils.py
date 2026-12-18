@@ -21,6 +21,23 @@ logger = get_logger(__name__)
 _IGNORE_INDEX = -100
 
 
+def seed_global_rngs(seed: int | None) -> None:
+    """Seed the global NumPy and MLX random state (``None`` leaves them alone).
+
+    Args:
+        seed: The training seed.
+    """
+    if seed is None:
+        return
+    np.random.seed(seed)
+    try:
+        import mlx.core as mx
+
+        mx.random.seed(seed)
+    except ImportError:
+        pass
+
+
 def iterate_batches(
     dataset: Any,
     batch_size: int,

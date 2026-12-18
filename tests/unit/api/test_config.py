@@ -86,9 +86,13 @@ class TestTrainingConfig:
         config = TrainingConfig()
         assert config.lm_weight == 1.0
         assert config.probe_weight == 1.0
-        assert config.learning_rate == 2e-5
+        assert config.learning_rate == 2e-4
+        assert config.weight_decay == 0.0
         assert config.num_epochs == 3
-        assert config.batch_size == 4
+        assert config.batch_size == 8
+        assert config.warmup_ratio == 0.0
+        assert config.eval_steps is None
+        assert config.seed == 42
         assert config.lr_schedule == "cosine"
         assert config.output_dir == "./checkpoints"
 

@@ -31,6 +31,7 @@ def _model(seed: int = 0) -> Model:
 
     base.config = _C()
     m = Model(base, DummyTokenizer(), backend_name="torch")
+    m.freeze_model()  # bf16 only casts the frozen base
     m.attach_probe(ProbeConfig(name="p", layers=[0]))  # default binary head
     return m
 
@@ -162,6 +163,7 @@ def test_bf16_multiclass_ce_probe_trains() -> None:
 
     base.config = _C()
     m = Model(base, DummyTokenizer(), backend_name="torch")
+    m.freeze_model()
     m.attach_probe(ProbeConfig(name="p", layers=[0], module_config={"out_features": 3}))
     tr = Trainer(
         model=m,
@@ -206,3 +208,66 @@ def test_base_precision_cast_leaves_buffers_alone() -> None:
         apply_base_precision(base, mode)
         assert base.inv_freq.dtype == torch.float32
         assert base.linear.weight.dtype == torch.bfloat16
+
+
+def test_base_precision_cast_keeps_trainable_params() -> None:
+    """Trainable params (e.g. LoRA on a bf16-loaded base) are never cast to bf16."""
+    torch = pytest.importorskip("torch")
+    from auto_chasm.trainers._torch_step import apply_base_precision
+
+    class _Base(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.frozen = torch.nn.Linear(4, 4).to(torch.bfloat16).requires_grad_(False)
+            self.adapter = torch.nn.Linear(4, 4)  # fp32, trainable
+
+    base = _Base()
+    for mode in ("fp32", "bf16", "fp16", "fp32"):
+        apply_base_precision(base, mode)
+        assert base.adapter.weight.dtype == torch.float32, mode
+        assert base.frozen.weight.dtype == torch.bfloat16, mode
+
+
+def test_bf16_restores_frozen_fp32_base_but_never_casts_trainable() -> None:
+    """bf16 casts only the frozen fp32 weights, and a later fp32 run restores them."""
+    torch = pytest.importorskip("torch")
+    from auto_chasm.trainers._torch_step import apply_base_precision
+
+    base = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+    base[0].requires_grad_(False)
+    apply_base_precision(base, "bf16")
+    assert base[0].weight.dtype == torch.bfloat16
+    assert base[1].weight.dtype == torch.float32
+    apply_base_precision(base, "fp32")
+    assert base[0].weight.dtype == torch.float32
+
+
+@pytest.mark.parametrize("mode", ["fp32", "bf16", "fp16"])
+def test_peft_lora_on_bf16_base_stays_fp32(mode: str) -> None:
+    """Regression: a bf16-loaded base (transformers 5 ``dtype="auto"``) dragged the
+    LoRA adapters down to bf16, even with ``mixed_precision="fp32"``."""
+    pytest.importorskip("peft")
+    from auto_chasm.backends import Backend
+    from auto_chasm.peft import apply_lora
+    from auto_chasm.trainers._torch_step import apply_base_precision
+
+    class _Tiny(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.q_proj = torch.nn.Linear(8, 8)
+            self.v_proj = torch.nn.Linear(8, 8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.v_proj(self.q_proj(x))
+
+        def prepare_inputs_for_generation(self, input_ids: object, **kw: object) -> dict:
+            return {"input_ids": input_ids}
+
+    base = _Tiny().to(torch.bfloat16)
+    wrapped = apply_lora(
+        base, r=4, alpha=8, target_modules=["q_proj", "v_proj"], backend=Backend(force="torch")
+    )
+    apply_base_precision(wrapped, mode)
+    dtypes = {n: p.dtype for n, p in wrapped.named_parameters()}
+    assert all(d == torch.float32 for n, d in dtypes.items() if "lora_" in n)
+    assert all(d == torch.bfloat16 for n, d in dtypes.items() if "lora_" not in n)

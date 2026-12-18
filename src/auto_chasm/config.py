@@ -144,9 +144,11 @@ class ProbeConfig:
 class TrainingConfig:
     """Configuration for the joint training loop.
 
-    Mirrors HuggingFace Trainer parameter naming where possible.
-    All standard training hyperparameters are exposed here; the trainer
-    does not hard-code any values.
+    Mirrors HuggingFace Trainer parameter naming where possible. This is the
+    single source of every training default: a trainer argument that is not
+    passed is read from the ``config`` given to the trainer, or from
+    ``TrainingConfig()`` when there is none. So ``Trainer(...)`` and
+    ``Trainer(..., config=TrainingConfig())`` train identically.
 
     Attributes:
         lm_weight: Weight for the language-modeling loss term.
@@ -164,20 +166,22 @@ class TrainingConfig:
         gradient_accumulation_steps: Accumulate gradients over N steps.
         warmup_ratio: Fraction of total steps for linear warmup.
         lr_schedule: Learning rate schedule type.
-        eval_steps: Evaluate every N steps.  ``0`` disables mid-epoch eval.
+        eval_steps: Evaluate every N steps.  ``None`` evaluates every
+            ``save_steps``; ``0`` disables mid-training eval.
         save_steps: Save checkpoint every N steps.  ``0`` disables mid-epoch saves.
         save_best_only: Reserved.  Best-checkpoint behavior is controlled by the
             trainer's ``keep_best_only`` constructor argument, not this field.
             Leave at the default (``True``); a non-default value raises
             ``NotImplementedError`` rather than being silently ignored.
         logging_steps: Log metrics every N steps.
-        seed: Random seed for reproducibility.
+        seed: Seeds the batch shuffle and the global NumPy/MLX random state, so a
+            run is reproducible. ``None`` leaves everything unseeded.
         mixed_precision: Precision mode. ``"fp32"`` (default) trains in full
             precision. ``"bf16"`` casts the frozen base to bfloat16 on both
-            backends, the separate probe head and the optimizer stay fp32 (LoRA
-            adapters live inside the base, so they are cast to bf16 too, as usual
-            for bf16 training); bf16 shares fp32's exponent range, so no loss
-            scaling is needed. ``"fp16"`` is **torch only** and uses
+            backends; trainable weights (probe heads, LoRA adapters) and the
+            optimizer stay in their loaded precision, so small updates are not
+            rounded away. bf16 shares fp32's exponent range, so no loss scaling
+            is needed. ``"fp16"`` is **torch only** and uses
             ``torch.autocast`` + a ``GradScaler`` (fp16's narrow range needs loss
             scaling); it raises ``NotImplementedError`` on MLX, prefer ``"bf16"``.
         output_dir: Directory for checkpoints and logs.
@@ -186,19 +190,19 @@ class TrainingConfig:
     lm_weight: float = 1.0
     probe_weight: float = 1.0
     probe_weights: dict[str, float] = field(default_factory=dict)
-    learning_rate: float = 2e-5
-    weight_decay: float = 0.01
+    learning_rate: float = 2e-4
+    weight_decay: float = 0.0
     max_grad_norm: float = 1.0
     num_epochs: int = 3
-    batch_size: int = 4
+    batch_size: int = 8
     gradient_accumulation_steps: int = 1
-    warmup_ratio: float = 0.1
+    warmup_ratio: float = 0.0
     lr_schedule: Literal["cosine", "linear", "constant"] = "cosine"
-    eval_steps: int = 500
-    save_steps: int = 500
+    eval_steps: int | None = None
+    save_steps: int = 100
     save_best_only: bool = True
-    logging_steps: int = 10
-    seed: int = 42
+    logging_steps: int = 25
+    seed: int | None = 42
     mixed_precision: Literal["fp32", "fp16", "bf16"] = "fp32"
     output_dir: str = "./checkpoints"
 

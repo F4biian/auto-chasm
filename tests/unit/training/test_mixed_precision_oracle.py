@@ -1,6 +1,6 @@
 """Oracle tests for bf16 mixed-precision training (frozen-base).
 
-`mixed_precision="bf16"` casts the (frozen) base model to bf16 for its forward,
+`mixed_precision="bf16"` casts the frozen base model to bf16 for its forward,
 while the trainable probe/adapter params and the optimizer stay fp32. These
 tests pin that the base really becomes bf16, the probes stay fp32, and training
 still *works* (gradients flow through the bf16 base into the fp32 probe and the
@@ -67,6 +67,7 @@ class TestBf16FrozenBaseTraining:
     def _model(self) -> Model:
         m = Model(_TinyMlp(), None, "mlx")
         m.model.config = _Cfg()
+        m.freeze_model()  # bf16 only casts the frozen base
         m.attach_probe(ProbeConfig(name="p", layers=[0]))
         return m
 
@@ -104,6 +105,32 @@ class TestBf16FrozenBaseTraining:
         last = trainer.step(next(batches))["loss"]
         # Gradients flow through the bf16 base into the fp32 probe: the loss drops.
         assert last < 0.5 * first, f"bf16 training did not reduce loss: {first} -> {last}"
+
+    def test_bf16_keeps_trainable_base_params_fp32(self) -> None:
+        """Only frozen weights go to bf16; trainable ones (e.g. LoRA) stay fp32."""
+        from auto_chasm.trainers.base import JointTrainer
+
+        m = self._model()
+        m.model.layers[1].unfreeze()  # stands in for a trainable adapter
+        trainer = JointTrainer(
+            model=m,
+            loss_fn=JointLoss(weights={"lm_head": 0.0}, losses={"p": "bce"}),
+            mixed_precision="bf16",
+        )
+        assert _dtypes(m.model.layers[1]) == {"mlx.core.float32"}
+        assert _dtypes(m.model.layers[0]) == {"mlx.core.bfloat16"}
+        assert _dtypes(trainer._train_model.base.output_proj) == {"mlx.core.bfloat16"}
+
+    def test_bf16_cast_reverts_on_reused_model(self) -> None:
+        """A later fp32 trainer on the same Model restores the base (torch parity)."""
+        from auto_chasm.trainers.base import JointTrainer
+
+        m = self._model()
+        loss = JointLoss(weights={"lm_head": 0.0}, losses={"p": "bce"})
+        JointTrainer(model=m, loss_fn=loss, mixed_precision="bf16")
+        assert _dtypes(m.model) == {"mlx.core.bfloat16"}
+        JointTrainer(model=m, loss_fn=loss, mixed_precision="fp32")
+        assert _dtypes(m.model) == {"mlx.core.float32"}
 
     def test_fp32_default_leaves_base_fp32(self) -> None:
         from auto_chasm.trainers.base import JointTrainer

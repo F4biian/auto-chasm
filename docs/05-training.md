@@ -143,7 +143,9 @@ reason, the trainer does not compile the training step for these models; pass
 
 ## Mixed precision
 
-Run the frozen model in bfloat16, while the trainable weights stay in float32:
+Run the frozen model in bfloat16, while the trainable weights (probes, LoRA adapters) and
+the optimizer keep their precision. Only frozen weights are cast, so freeze the base first,
+for example with `model.prepare_for_joint_training()`:
 
 ```python
 from auto_chasm import TrainingConfig
@@ -159,6 +161,14 @@ trainer.train(train)
 
 `"bf16"` works on both backends. `"fp16"` is available on PyTorch only. See
 [`demo/demo_mixed_precision.py`](../demo/demo_mixed_precision.py).
+
+The precision the model is loaded in is a separate choice. On PyTorch, transformers 5
+loads a model in the dtype of its checkpoint, which is often bfloat16. Pass `dtype` to
+choose it yourself:
+
+```python
+model = Model.from_pretrained("Qwen/Qwen3-0.6B", backend_name="torch", dtype="float32")
+```
 
 ## Class imbalance
 
@@ -190,7 +200,7 @@ Trainer(model=model, loss_fn=loss, num_iters=10, batch_size=4).train(kind_data)
 | `grad_clip_norm` | `1.0` | gradient clipping |
 | `lr_schedule` | `"cosine"` | `"cosine"`, `"linear"` or `"constant"` |
 | `warmup_ratio` | `0.0` | share of updates used for warmup |
-| `eval_steps` | `None` | evaluate every N steps |
+| `eval_steps` | `None` | evaluate every N steps; `None` uses `save_steps`, `0` turns it off |
 | `eval_metrics_fn` | `None` | extra validation metrics |
 | `early_stopping_patience` | `0` | `0` turns early stopping off |
 | `early_stopping_metric` | `"val_loss"` | the metric to watch |
@@ -204,7 +214,11 @@ Trainer(model=model, loss_fn=loss, num_iters=10, batch_size=4).train(kind_data)
 | `save_history` | `True` | write `training_history.json` |
 | `callbacks` | `None` | functions called during training |
 | `verbose` | `True` | print progress |
-| `seed` | `None` | seed for the batch order |
+| `seed` | `42` | seeds the batch order and the NumPy/MLX random state; `None` leaves them unseeded |
 | `compile_step` | `None` | compile the MLX training step; `None` decides per model |
 | `config` | `None` | a `TrainingConfig`; explicit options win over it |
+
+Every default above lives on `TrainingConfig`. An option you do not pass comes from
+`config`, or from `TrainingConfig()` when there is none, so
+`TrainingConfig(mixed_precision="bf16")` changes the precision and nothing else.
 </details>

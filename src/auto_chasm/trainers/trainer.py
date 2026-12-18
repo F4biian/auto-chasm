@@ -20,6 +20,7 @@ from auto_chasm.config import TrainingConfig
 from auto_chasm.history import History
 from auto_chasm.logger import get_logger
 from auto_chasm.model import Model
+from auto_chasm.trainers.data_utils import seed_global_rngs
 from auto_chasm.trainers.wrappers import (
     TrainerCallback,
 )
@@ -131,7 +132,7 @@ class Trainer:
         lr_schedule: str = _UNSET,
         warmup_ratio: float = _UNSET,
         eval_metrics_fn: Callable[..., dict[str, float]] | None = None,
-        seed: int | None = None,
+        seed: int | None = _UNSET,
         config: TrainingConfig | None = None,
     ) -> None:
         """Initialize the trainer.
@@ -140,21 +141,9 @@ class Trainer:
         mapped hyperparameters.  Individual keyword arguments override
         config values when explicitly provided.
         """
-        if config is not None:
-            import numpy as np
-
-            np.random.seed(config.seed)
-            try:
-                import mlx.core as mx
-
-                mx.random.seed(config.seed)
-            except ImportError:
-                pass
-
         self.model = model
         self.loss_fn = loss_fn
         self.eval_metrics_fn = eval_metrics_fn
-        self.seed = seed
         self.num_iters = num_iters
         self.max_seq_length = max_seq_length
         self.early_stopping_patience = early_stopping_patience
@@ -176,32 +165,33 @@ class Trainer:
         # step() call and reused across the manual loop.
         self._torch_step_state: dict[str, Any] | None = None
 
-        # Mapped hyperparameters: an explicit kwarg wins (even when it equals a
-        # library default); otherwise ``config`` supplies the value; otherwise the
-        # documented default. Using a sentinel (not "== default") is what lets a user
-        # force, say, learning_rate=2e-4 alongside a config that sets something else.
-        def _pick(explicit: Any, cfg_attr: str, default: Any) -> Any:
-            if explicit is not _UNSET:
-                return explicit
-            return getattr(config, cfg_attr) if config is not None else default
+        # Every hyperparameter has exactly one default, on TrainingConfig. An explicit
+        # kwarg wins (even when it equals the default); otherwise ``config`` supplies
+        # the value, or TrainingConfig() when there is no config.
+        defaults = config if config is not None else TrainingConfig()
 
-        self.learning_rate = _pick(learning_rate, "learning_rate", 2e-4)
-        self.weight_decay = _pick(weight_decay, "weight_decay", 0.0)
-        self.grad_clip_norm = _pick(grad_clip_norm, "max_grad_norm", 1.0)
-        self.batch_size = _pick(batch_size, "batch_size", 8)
-        self.grad_accum_steps = _pick(grad_accum_steps, "gradient_accumulation_steps", 1)
-        self.logging_steps = _pick(logging_steps, "logging_steps", 25)
-        self.save_steps = _pick(save_steps, "save_steps", 100)
-        self.output_dir = Path(_pick(output_dir, "output_dir", "./checkpoints"))
-        self.eval_steps = _pick(eval_steps, "eval_steps", None)
-        self.lr_schedule: str = _pick(lr_schedule, "lr_schedule", "cosine")
-        self.warmup_ratio: float = _pick(warmup_ratio, "warmup_ratio", 0.0)
+        def _pick(explicit: Any, cfg_attr: str) -> Any:
+            return explicit if explicit is not _UNSET else getattr(defaults, cfg_attr)
+
+        self.learning_rate = _pick(learning_rate, "learning_rate")
+        self.weight_decay = _pick(weight_decay, "weight_decay")
+        self.grad_clip_norm = _pick(grad_clip_norm, "max_grad_norm")
+        self.batch_size = _pick(batch_size, "batch_size")
+        self.grad_accum_steps = _pick(grad_accum_steps, "gradient_accumulation_steps")
+        self.logging_steps = _pick(logging_steps, "logging_steps")
+        self.save_steps = _pick(save_steps, "save_steps")
+        self.output_dir = Path(_pick(output_dir, "output_dir"))
+        self.eval_steps = _pick(eval_steps, "eval_steps")
+        self.lr_schedule: str = _pick(lr_schedule, "lr_schedule")
+        self.warmup_ratio: float = _pick(warmup_ratio, "warmup_ratio")
+        self.seed = _pick(seed, "seed")
+        seed_global_rngs(self.seed)
 
         # Config-only fields (no dedicated kwarg to override them).
         self._probe_weights: dict[str, float] = {}
         self._config_lm_weight: float | None = None
         self._config_probe_weight: float | None = None
-        self._mixed_precision: str = "fp32"
+        self._mixed_precision: str = defaults.mixed_precision
 
         if config is not None:
             self._probe_weights = config.probe_weights
@@ -212,7 +202,6 @@ class Trainer:
                 self._config_lm_weight = config.lm_weight
             if config.probe_weight != 1.0:
                 self._config_probe_weight = config.probe_weight
-            self._mixed_precision = config.mixed_precision
 
         self._apply_probe_weights()
 
@@ -381,6 +370,7 @@ class Trainer:
             from auto_chasm.trainers.base import JointTrainer
 
             self._joint_trainer = JointTrainer(
+                seed=self.seed,
                 model=self.model,
                 loss_fn=self.loss_fn,
                 learning_rate=self.learning_rate,

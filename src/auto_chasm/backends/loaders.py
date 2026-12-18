@@ -89,17 +89,22 @@ def load_torch(model_name: str, **kwargs: Any) -> tuple[Any, Any]:  # pragma: no
         Tuple of ``(model, tokenizer)``.
     """
     import torch
+    import transformers
+    from packaging.version import Version
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    # Optional load dtype (e.g. "bfloat16"): applies to the model only, torch_dtype is
+    # Optional load dtype (e.g. "bfloat16"): applies to the model only, a dtype is
     # not a valid tokenizer arg, so pop it out of the shared kwargs first. None -> the
-    # transformers default (fp32). Probing experiments pass bf16 to control the geometry.
+    # transformers default: fp32 before v5, the checkpoint's own dtype (often bf16) since.
+    # Probing experiments pass bf16 to control the geometry.
     dtype = kwargs.pop("dtype", None)
     model_kwargs = dict(kwargs)
     if dtype is not None:
         if isinstance(dtype, str) and dtype != "auto":
             dtype = getattr(torch, dtype)  # "bfloat16" -> torch.bfloat16
-        model_kwargs["torch_dtype"] = dtype
+        # transformers renamed ``torch_dtype`` to ``dtype`` in 4.56 and warns on the old name.
+        new_name = Version(transformers.__version__) >= Version("4.56")
+        model_kwargs["dtype" if new_name else "torch_dtype"] = dtype
 
     tokenizer = AutoTokenizer.from_pretrained(model_name, **kwargs)
     try:
